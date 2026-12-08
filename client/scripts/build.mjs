@@ -15,7 +15,7 @@ try {
   const library=path.dirname(require.resolve('@typescript/typescript-linux-arm64/package.json'))+'/lib';
   cpSync(library,temporary,{recursive:true});
   const executable=path.join(temporary,'tsc');chmodSync(executable,0o755);run(executable,['-b']);
- }else run(process.execPath,[require.resolve('typescript/bin/tsc'),'-b']);
+ }else run(process.execPath,[path.join(path.dirname(require.resolve('typescript/package.json')),'bin/tsc'),'-b']);
  run(process.execPath,[path.join(path.dirname(require.resolve('vite/package.json')),'bin/vite.js'),'build']);
  const dist=path.resolve('dist');
  const hash=createHash('sha256');

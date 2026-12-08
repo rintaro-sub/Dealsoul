@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 dist/
 *.tsbuildinfo
 .env
@@ -13,3 +13,6 @@ live*.json
 mina-live.json
 server/data/
 .DS_Store
+
+# ComfyUI raw renders (gen_art.py output before WebP conversion)
+tools/raw/

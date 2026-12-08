@@ -5,6 +5,7 @@ import { Services } from './services.js';
 import { applyAction } from './actions.js';
 import { invariant, rng } from './engine.js';
 import { validateTextReferences } from './references.js';
+import { objectives } from './objectives.js';
 
 const JAPANESE = /[ぁ-んァ-ヶ一-龯々]/;
 const fail = (message,code='validation_failed') => { const error=new Error(message);error.code=code;throw error; };
@@ -15,6 +16,7 @@ const array = (value, max) => Array.isArray(value) && value.length <= max;
 export function validateGmOutput(output, store, input = '') {
   if (!output || typeof output !== 'object' || Array.isArray(output)) fail('GM output must be an object');
   if (!text(output.narration, 12000)) fail('narration must be a non-empty string up to 12000 chars');
+  output.choices = sanitizeChoices(output.choices);
   if (!array(output.dialogue, 30) || !array(output.actions, 12) || !array(output.new_entities, 0) ||
       !array(output.new_facts, 12) || !array(output.new_memories, 12) || !array(output.checks, 8)) fail('invalid or unsupported GM arrays');
   if (!int(output.time_cost, 0, 4)) fail('time_cost must be integer 0..4');
@@ -56,9 +58,9 @@ export class Game {
     this.llm={gm:callGm,mina:callMina,world:callWorld,tiger:callTiger,daily:callDaily,...options.llm};
   }
   recentTurns(){return this.store.db.prepare('SELECT * FROM turns ORDER BY id DESC LIMIT 40').all().reverse().map(t=>({...t,response:JSON.parse(t.response_json),response_json:undefined}));}
-  context(mina=false){const s=this.store.state(),db=this.store.db;return {...s,ventures:db.prepare('SELECT id FROM ventures').all().map(v=>this.services.ventures.get(v.id)),facts:mina?db.prepare("SELECT f.* FROM facts f WHERE f.source!='city' OR EXISTS(SELECT 1 FROM world_events e WHERE e.discovered=1 AND e.actor_id=f.subject_id AND json_extract(e.detail_json,'$.fact')=f.fact)").all():db.prepare('SELECT * FROM facts').all(),memories:db.prepare('SELECT * FROM memories').all(),player_relations:db.prepare('SELECT * FROM player_relations').all(),summaries:db.prepare('SELECT * FROM summaries ORDER BY id DESC LIMIT 30').all(),needs:mina?undefined:db.prepare('SELECT * FROM needs').all(),discovered_needs:this.services.world.discovered(),learning_log:this.services.learning.status().learning_log,settings:this.services.settings()};}
+  context(mina=false){const s=this.store.state(),db=this.store.db;return {...s,ventures:db.prepare('SELECT id FROM ventures').all().map(v=>this.services.ventures.get(v.id)),facts:mina?db.prepare("SELECT f.* FROM facts f WHERE f.source!='city' OR EXISTS(SELECT 1 FROM world_events e WHERE e.discovered=1 AND e.actor_id=f.subject_id AND json_extract(e.detail_json,'$.fact')=f.fact)").all():db.prepare('SELECT * FROM facts').all(),memories:db.prepare('SELECT * FROM memories').all(),player_relations:db.prepare('SELECT * FROM player_relations').all(),summaries:db.prepare('SELECT * FROM summaries ORDER BY id DESC LIMIT 30').all(),needs:mina?undefined:db.prepare('SELECT * FROM needs').all(),discovered_needs:this.services.world.discovered(),learning_log:this.services.learning.status().learning_log,settings:this.services.settings(),objective:(()=>{try{const c=objectives(this.store).current;return c?{label:c.label,hint:c.hint}:null;}catch{return null;}})()};}
   recordTurn(route,input,response){const s=this.store.state();return Number(this.store.db.prepare('INSERT INTO turns(day,slot,route,input,response_json,created_at) VALUES(?,?,?,?,?,?)').run(s.day,s.slot,route,input,JSON.stringify(response),new Date().toISOString()).lastInsertRowid);}
-  safeGmFallback(input,warning){const o={narration:warning==='gm_unavailable'?'接続で応答を確定できませんでした。ゲームの状態は変更していません。「再実行」で同じ入力を試せます。':'検証で応答を確定できませんでした。ゲームの状態は変更していません。「再実行」で同じ入力を試せます。',dialogue:[],actions:[],new_entities:[],new_facts:[],new_memories:[],checks:[],time_cost:0,mode_change:null,warnings:[warning]};return {turn_id:this.recordTurn('gm',input,o),route:'gm',...o,state:this.clientState()};}
+  safeGmFallback(input,warning){const o={narration:warning==='gm_unavailable'?'接続で応答を確定できませんでした。ゲームの状態は変更していません。「再実行」で同じ入力を試せます。':'検証で応答を確定できませんでした。ゲームの状態は変更していません。「再実行」で同じ入力を試せます。',dialogue:[],actions:[],new_entities:[],new_facts:[],new_memories:[],checks:[],time_cost:0,mode_change:null,choices:[],warnings:[warning]};return {turn_id:this.recordTurn('gm',input,o),route:'gm',...o,state:this.clientState()};}
   clientState(){return this.services.dashboard().state;}
   rebind(){Object.assign(this.services,new Services(this.store));}
   restore(snapshot, checkpoints){restore(this.store,snapshot,checkpoints);this.rebind();}
@@ -272,4 +274,12 @@ export function diagnosticReason(error){
   const message=String(error.message||'');
   for(const [pattern,reason] of [[/knowledge claim/,'npc_knowledge_scope'],[/claim_subject|topic_subject/,'entity_claim_schema'],[/narration/,'narration_schema'],[/arrays/,'array_schema'],[/time_cost/,'time_cost_schema'],[/dialogue|speaker|Japanese|must use/,'dialogue_schema'],[/proposal|concession/,'proposal_evidence'],[/chatter/,'conversation_semantics'],[/world_request|world\./,'world_request_schema'],[/move location/,'move_location'],[/Unpersisted/,'unpersisted_reference']])if(pattern.test(message))return reason;
   return error instanceof LlmUnavailable?'connection':error instanceof SyntaxError?'json_syntax':'action_or_state_constraint';
+}
+
+// Suggested next actions are advisory UI hints only: malformed entries are dropped, never fatal.
+export function sanitizeChoices(value){
+  if(!Array.isArray(value))return [];
+  const seen=new Set();
+  return value.filter(c=>c&&typeof c==='object'&&text(c.label,40)&&text(c.input,300)).map(c=>({label:c.label.trim().slice(0,24),input:c.input.trim()}))
+    .filter(c=>!seen.has(c.input)&&seen.add(c.input)&&!/^ミナ/.test(c.input)).slice(0,4);
 }

@@ -8,7 +8,7 @@
     "build": "node scripts/build.mjs",
     "test": "node --experimental-strip-types --test --test-isolation=none test/client.test.mjs test/pwa.test.mjs",
     "test:contract": "node --experimental-strip-types test/server-contract.mjs",
-    "qa:dom": "node test/dom-check.cjs && node test/ux-dom.cjs && node test/people-dom.cjs && node test/mobile-reconcile-dom.cjs && node test/retry-rollback-dom.cjs"
+    "qa:dom": "node test/ui-dom.cjs"
   },
   "dependencies": {
     "react": "file:vendor/react-19.3.0.tgz",
