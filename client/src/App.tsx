@@ -1,180 +1,265 @@
-import InstallApp,{useInstallApp} from './InstallApp';
-import ChatSpeaker from './ChatSpeaker';
-import PersonCard, { Avatar } from './PersonCard';
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import * as api from './api';
-import { hasBreach, termsOf, nextDeadline, vocabularyWords, messagesFrom, learningRows, milestones, adventure } from './model';
-import { money, object, textOf, type Message, type Row, type Snapshot } from './types';
-import { blankDrafts, gameScope, readDrafts, writeDrafts, clearDraftStorage, completeDraft, readPreferences, savePreferences, nearBottom, type Preferences, pendingRequest, savePendingRequest } from './composer';
-const tabs = [['chat','物語','◈'],['ledger','帳簿','▤'],['deals','Deal','◇'],['people','人物録','♙'],['map','地図','⌘'],['learn','学習ノート','✧'],['settings','設定','⚙']] as const;
-const clauses = [['parties','当事者'],['obligations','各自の義務・品質・数量'],['consideration','対価・支払い方法'],['duration','期間'],['due_day','期日'],['default','違約条項'],['cancellation','解約条件'],['exclusivity','独占・競業'],['liability_cap','責任の上限'],['disputes','紛争時の扱い'],['language','言語']] as const;
-const relationLabels: Row = {trust:'信用', affection:'好意',respect:'敬意',obligation:'貸し借り',grudge:'恨み'};
-const empty: Snapshot = {state:{}};
-function Panel({title, children, extra}: {title:string; children:ReactNode; extra?:ReactNode}) { return <section className="panel"><div className="panel-heading"><h2>{title}</h2>{extra}</div>{children}</section>; }
-function Empty({children='記録はまだありません。物語の中で見つけたことが、ここに残ります。'}:{children?:ReactNode}) { return <p className="empty">{children}</p>; }
-function Fields({data}: {data:Row}) { return <dl className="fields">{Object.entries(data).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value==null?'未取得':textOf(value)}</dd></div>)}</dl>; }
-function Records({rows,emptyText}: {rows:Row[];emptyText?:string}) { return rows.length ? <div className="records">{rows.map((row,i)=><article key={row.id || i}><h3>{row.title || row.name || row.term || row.concept || row.domain || row.kind || `記録 ${i+1}`}</h3>{(row.kind || row.type)==='correction'?<Fields data={{原文:row.original ?? row.original_text,修正文:row.corrected ?? row.corrected_text,理由:row.reason,より自然な言い方:row.natural ?? row.natural_expression}}/>:<Fields data={Object.fromEntries(Object.entries(row).filter(([k])=>!['id','title','name','term','concept'].includes(k)))}/>}</article>)}</div> : <Empty>{emptyText}</Empty>; }
+import { useGame, type Target } from './useGame';
+import { latestChoices, hasBreach, termsOf, messagesFrom, nextDeadline } from './model';
+import { textOf, type Row } from './types';
+import { art, DISTRICTS } from './art';
+import { Modal, Coins, Portrait, SLOT_NAMES, Empty, npcName } from './ui';
+import PersonCard from './PersonCard';
+import Prologue from './Prologue';
+import Story from './screens/Story';
+import Goals, { DebtCard } from './screens/Goals';
+import Business, { CLAUSES, clauseText } from './screens/Business';
+import People, { knownPeople, RELATIONS } from './screens/People';
+import Notes from './screens/Notes';
+import Settings from './screens/Settings';
+
+const TABS = [
+  { id: 'story', label: '物語', icon: '📖' },
+  { id: 'goals', label: '目標', icon: '🎯' },
+  { id: 'business', label: '商い', icon: '💰' },
+  { id: 'people', label: '人物', icon: '👥' },
+  { id: 'notes', label: 'ノート', icon: '📝' },
+] as const;
+type Tab = typeof TABS[number]['id'] | 'settings';
+type ModalState = { kind: 'person'; id: string } | { kind: 'word'; data: Row } | { kind: 'seal'; data: Row } | { kind: 'new' } | { kind: 'import'; file: File } | { kind: 'pitch'; data: Row } | { kind: 'move' } | { kind: 'time' } | null;
+
 export default function App() {
- const installApp=useInstallApp();
- const [needsLogin,setNeedsLogin]=useState(false),[sessionEnabled,setSessionEnabled]=useState(false),[loginError,setLoginError]=useState('');
- const locked=useRef(false),sessionGeneration=useRef(0);
- const [legacyWords,setLegacyWords]=useState<Row[]>(()=>{try{const value=JSON.parse(localStorage.getItem('dealsoul-vocabulary') || '[]');return Array.isArray(value)?value:[];}catch{return [];}});
- const [reviewAnswers,setReviewAnswers]=useState<Row>({}),[reviewResults,setReviewResults]=useState<Row>({}),[plan,setPlan]=useState('');
- const [snapshot,setSnapshot]=useState<Snapshot>(empty), [messages,setMessages]=useState<Message[]>([]), [tab,setTab]=useState('chat'), [connected,setConnected]=useState(false),[loading,setLoading]=useState(true),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[input,setInput]=useState(''),[recipient,setRecipient]=useState('gm');
- const [editing,setEditing]=useState<{turnId:number;text:string;revision:string}|null>(null);
- const noteDrafts=useRef<Record<string,string>>({});
- const drafts=useRef(blankDrafts()),scope=useRef(''),recipientRef=useRef('gm'),composing=useRef(false),follow=useRef(true);
- const [preferences,setPreferences]=useState(readPreferences),[storageWarning,setStorageWarning]=useState(false),[unread,setUnread]=useState(false),[uncertain,setUncertain]=useState(false);
- const [pendingTurn,setPendingTurn]=useState<{id:string;text:string;target:string;started:number;stage:string;stageStarted:number}|null>(null),[elapsed,setElapsed]=useState(0),[receipt,setReceipt]=useState<{id:string;status:string}|null>(null),[reward,setReward]=useState('');
- const previousState=useRef<Snapshot|null>(null),feedbackAllowed=useRef(false),lastAttempt=useRef('');
- function persistDrafts(){try{if(!writeDrafts(sessionStorage,scope.current || 'awaiting-state',drafts.current))setStorageWarning(true);}catch{setStorageWarning(true);}}
- function editInput(value:string){const d=drafts.current[recipientRef.current];drafts.current[recipientRef.current]={...d,text:value,revision:d.revision+1};setInput(value);persistDrafts();}
- function chooseRecipient(value:string){recipientRef.current=value;setRecipient(value);setInput(drafts.current[value].text);}
- function clearPending(){try{savePendingRequest(sessionStorage,scope.current,'');}catch{}setUncertain(false);}
- function resetDrafts(){setEditing(null);noteDrafts.current={};try{clearDraftStorage(sessionStorage);}catch{}drafts.current=blankDrafts();setInput('');scope.current='';setReceipt(null);setUncertain(false);}
- function fillDraft(value:string,target=recipientRef.current){if(drafts.current[target].text && !window.confirm('入力中の下書きを、この候補に置き換えますか？'))return;chooseRecipient(target);editInput(value);setTab('chat');requestAnimationFrame(()=>textarea.current?.focus());}
- function updatePreference(key:keyof Preferences,value:boolean){setPreferences(p=>{const next={...p,[key]:value};savePreferences(next);return next;});feedbackAllowed.current=true;}
- async function copyDraft(){try{await navigator.clipboard.writeText(input || pendingTurn?.text || lastAttempt.current);setNotice('内容をコピーしました。');}catch{setNotice('コピーできませんでした。入力欄の文字を選択してコピーしてください。');}}
- function feedback(){if(preferences.feedback && feedbackAllowed.current){try{navigator.vibrate?.(18);}catch{}}}
- const settings=snapshot.settings || {};
- const vocabulary=snapshot.vocabulary || [];
- const [modal,setModal]=useState<{kind:string;data?:any}|null>(null),[confirm,setConfirm]=useState(''),[ack,setAck]=useState(false),[name,setName]=useState(''),[word,setWord]=useState<Row|null>(null),[definition,setDefinition]=useState(''),[learningTab,setLearningTab]=useState('all'),[stamped,setStamped]=useState(false);
- const dialogOrigin=useRef<HTMLElement|null>(null);
- const operation=useRef(false),chatScroll=useRef(0),log=useRef<HTMLDivElement>(null),abort=useRef<AbortController|null>(null),end=useRef<HTMLDivElement>(null),textarea=useRef<HTMLTextAreaElement>(null),dialog=useRef<HTMLDialogElement>(null);
- const state=object(snapshot.state),entities=snapshot.entities || [],deals=snapshot.deals || [],knownIds=new Set(['mina',...messages.filter(m=>m.kind==='npc').map(m=>m.speaker),...deals.flatMap(d=>[d.drafter_id,d.counterparty_id])]),people=entities.filter(e=>['npc','person','character'].includes(e.kind) && (e.met===true || knownIds.has(e.id))), places=entities.filter(e=>['location','place','district','shop'].includes(e.kind) && (e.discovered===true || e.id===state.location_id));
- const pitch=(snapshot.pitch_sessions || []).find(p=>['active','in_progress','open'].includes(p.status)); const interview=!!pitch || ['pitch','interview'].includes(state.mode); const timeoutUsed=pitch?.timeouts_used ?? snapshot.state.timeouts_used; const timeouts=timeoutUsed==null?null:Math.max(0,2-Number(timeoutUsed));
- const breach=hasBreach(state); const nextDue=nextDeadline(snapshot);
- function requireLogin() {
-  locked.current=true;sessionGeneration.current++;abort.current?.abort();setNeedsLogin(true);setSessionEnabled(true);
-  setConnected(false);setEditing(null);setSnapshot(empty);setMessages([]);setModal(null);setWord(null);setPlan('');setDefinition('');setName('');setReviewAnswers({});setReviewResults({});setError('');setNotice('');setAck(false);setConfirm('');setStamped(false);
- }
- async function refresh(syncMessages=false) {
-  const generation=sessionGeneration.current;
-  let data;try{data=await api.getSnapshot();}catch(e){setConnected(false);throw e;}
-  if(locked.current || generation!==sessionGeneration.current)throw new api.AuthError();
-  const nextScope=gameScope(data);
-  if(scope.current!==nextScope){
-   let restored=blankDrafts();try{restored=readDrafts(sessionStorage,nextScope);}catch{}
-   if(!scope.current)for(const target of ['gm','mina'])if(drafts.current[target].text)restored[target]=drafts.current[target];
-   scope.current=nextScope;try{const saved=JSON.parse(sessionStorage.getItem('dealsoul-edit:'+nextScope)||'null');setEditing(saved&&data.turns?.some(t=>t.id===saved.turnId&&t.can_rollback)?saved:null);}catch{setEditing(null);}drafts.current=restored;setInput(restored[recipientRef.current].text);persistDrafts();
-   try{sessionStorage.removeItem('dealsoul-draft:awaiting-state');const interrupted=pendingRequest(sessionStorage,nextScope);if(interrupted){lastAttempt.current=interrupted;setUncertain(true);setError('前回の送信中に画面が閉じられました。下書きは保持しています。再送信の前に「状態を確認」で履歴を確認してください。');}}catch{}
-  }
-  setSnapshot(data);setConnected(true);if(syncMessages && data.turns)setMessages(messagesFrom(data.turns));return data;
- }
- useEffect(()=>{
-  try{drafts.current=readDrafts(sessionStorage,'awaiting-state');setInput(drafts.current[recipientRef.current].text);}catch{}
-  const unsubscribe=api.onUnauthorized(requireLogin);
-  refresh(true).then(async()=>{const session=await api.sessionStatus();if(!locked.current)setSessionEnabled(session?.authenticated===true);}).catch(e=>{setConnected(false);if(!(e instanceof api.AuthError))setError(e.message);}).finally(()=>setLoading(false));
-  return ()=>{unsubscribe();abort.current?.abort();};
- },[]);
- async function signIn(event:FormEvent<HTMLFormElement>) {
-  event.preventDefault();if(operation.current)return;
-  const field=event.currentTarget.elements.namedItem('token') as HTMLInputElement;
-  let token=field.value;field.value='';setLoginError('');
-  operation.current=true;setBusy(true);
-  try { const pending=api.login(token);token='';await pending;locked.current=false;sessionGeneration.current++;await refresh(true);setNeedsLogin(false);setSessionEnabled(true);if(uncertain)setError('下書きを保持しています。再送信の前に「状態を確認」で会話履歴を確認してください。');setTab('chat'); }
-  catch(e) { setLoginError(e instanceof api.AuthError?'ログインできませんでした。トークンを確認してください。':e instanceof Error?e.message:'ログインできませんでした。'); }
-  finally { token='';operation.current=false;setBusy(false); }
- }
- useEffect(()=>{if(!scope.current)return;try{if(editing)sessionStorage.setItem('dealsoul-edit:'+scope.current,JSON.stringify(editing));else sessionStorage.removeItem('dealsoul-edit:'+scope.current);}catch{setStorageWarning(true);}},[editing]);
- useEffect(()=>{const el=log.current;if(el){if(follow.current)el.scrollTop=el.scrollHeight;else setUnread(true);}},[messages]);
- useEffect(()=>{if(editing){follow.current=false;requestAnimationFrame(()=>log.current?.querySelector('.turn-editor')?.scrollIntoView?.({block:'nearest'}));}},[editing?.turnId]);
- useEffect(()=>{if(!pendingTurn)return;const timer=setInterval(()=>setElapsed(Math.floor((Date.now()-pendingTurn.stageStarted)/1000)),1000);setElapsed(0);return()=>clearInterval(timer);},[pendingTurn?.stage,pendingTurn?.id]);
- useEffect(()=>{const previous=previousState.current;previousState.current=snapshot;if(!previous || previous.state.day==null || snapshot.state.day==null)return;
- const unlocked=milestones(snapshot).filter(m=>m.unlocked&&!milestones(previous).find(p=>p.id===m.id)?.unlocked);
- const improved=adventure(snapshot).skills.find(s=>{const old=previous.skill_map?.find(p=>p.domain===s.domain);return old && s.level>old.level;});
- const changes=[snapshot.state.cash!==previous.state.cash?'所持金を更新':'',snapshot.deals?.length!==previous.deals?.length?'Deal の記録を更新':'',improved?`${improved.domain} の学びが深まりました`:'',...unlocked.map(m=>`記録を解放：${m.title}`)].filter(Boolean);
- if(changes.length){setReward(changes.join(' · '));feedback();const timer=setTimeout(()=>setReward(''),3500);return()=>clearTimeout(timer);}
- },[snapshot]);
- useEffect(()=>{if(tab==='chat' && log.current) log.current.scrollTop=chatScroll.current;},[tab]);
- useEffect(()=>{if(textarea.current){textarea.current.style.height='auto';textarea.current.style.height=`${Math.min(180,textarea.current.scrollHeight)}px`;}},[input,tab]);
- useEffect(()=>{const offline=()=>{setConnected(false);setNotice('未接続です。下書きを保持しています。接続後に状態を再読込してください。');};window.addEventListener('offline',offline);return()=>window.removeEventListener('offline',offline);},[]);
- useEffect(()=>{const viewport=window.visualViewport;const update=()=>{document.documentElement.style.setProperty('--viewport-height',`${viewport?.height || window.innerHeight}px`);document.documentElement.style.setProperty('--viewport-top',`${viewport?.offsetTop || 0}px`);};update();viewport?.addEventListener('resize',update);viewport?.addEventListener('scroll',update);window.addEventListener('resize',update);return()=>{viewport?.removeEventListener('resize',update);viewport?.removeEventListener('scroll',update);window.removeEventListener('resize',update);};},[]);
- useEffect(()=>{if(modal || word){if(!dialog.current?.open){dialogOrigin.current=document.activeElement as HTMLElement;dialog.current?.showModal();dialog.current?.querySelector<HTMLButtonElement>('.dialog-close')?.focus();}}else if(dialog.current?.open){dialog.current.close();dialogOrigin.current?.focus();}},[modal,word]);
- async function action(fn:()=>Promise<void>) { if(operation.current)return; operation.current=true;setBusy(true);setError('');setNotice('');try{await fn();}catch(e){setAck(false);setConfirm('');if(!locked.current)setError(e instanceof TypeError?'通信に失敗しました。処理が確定した可能性があります。再実行の前に状態を再読込してください。':e instanceof Error?e.message:'処理に失敗しました。');}finally{operation.current=false;setBusy(false);} }
- function closeModal(){if(busy||dialog.current?.querySelector('[aria-busy="true"]'))return;setModal(null);setWord(null);setConfirm('');setAck(false);}
- async function send(event?:FormEvent, explicit?:string, target=recipientRef.current, deliberate=false, replacement?:{turn_id:number;edit_input?:string}) {
-  event?.preventDefault();const submitted={...drafts.current[target]};const message=(explicit ?? submitted.text).trim();
-  if(navigator.onLine===false || !message || operation.current || locked.current || composing.current || !connected || uncertain)return;
-  if(!explicit && submitted.sent?.trim()===message && !deliberate){setNotice('送信済みの内容です。「同じ内容をもう一度送る」から送信できます。');return;}
-  const refocus=document.activeElement===textarea.current;feedbackAllowed.current=true;operation.current=true;setTab('chat');setBusy(true);setError('');setNotice('');
-  lastAttempt.current=message;try{if(!savePendingRequest(sessionStorage,scope.current,message))setStorageWarning(true);}catch{setStorageWarning(true);}
-  const id=crypto.randomUUID();const controller=new AbortController();abort.current=controller;const generation=sessionGeneration.current;
-  setPendingTurn({id,text:message,target,started:Date.now(),stage:'送信中…',stageStarted:Date.now()});setReceipt(null);
-  let route=target==='mina'||message.startsWith('ミナ')||message==='タイム'?'mina':'gm';let gotState=false;let reconciled:Snapshot|undefined;
-  const pending:Message[]=[];
-  setMessages(m=>[...m,{id:`${id}-p`,speaker:'あなた',text:message,kind:'player'}]);
-  try {
-   await api.turn({input:message,target:message==='タイム'?'mina':target,expected_revision:state.revision,...(replacement?{...replacement,expected_revision:state.revision}:{})},controller.signal,(event,data)=>{
-    if(locked.current || controller.signal.aborted || generation!==sessionGeneration.current)return;
-    if(event==='error'||data.error)throw new Error(textOf(data.error || data.message));
-    if(event==='queued'){setPendingTurn(p=>p?{...p,stage:'順番待ち',stageStarted:Date.now()}:p);return;}
-    if(event==='turn'){route=data.route || route;setPendingTurn(p=>p?{...p,stage:'応答を生成中',stageStarted:Date.now()}:p);if(data.warnings?.length)setNotice(`応答情報: ${data.warnings.join(', ')}`);return;}
-    if(event==='reset'){const hadProvisional=pending.length>0;pending.length=0;setMessages(m=>m.filter(x=>!x.id.startsWith(`${id}-n`)));if(hadProvisional)setPendingTurn(p=>p?{...p,stage:'検証のため再生成中',stageStarted:Date.now()}:p);return;}
-    if(event==='committed'){if(data.warnings?.length)setNotice(`応答情報: ${data.warnings.join(', ')}`);pending.length=0;route=data.route||route;if(data.narration)pending.push({id:`${id}-n`,speaker:route==='mina'?'ミナ':'語り手',kind:route==='mina'?'mina':'narration',text:data.narration});}
-    if(event==='state'){const next=api.normalize(data);if(data.reconciled)reconciled=next;setSnapshot(next);setConnected(true);gotState=true;return;}
-    setPendingTurn(p=>p?.stage==='送信中…'?{...p,stage:'応答を生成中',stageStarted:Date.now()}:p);
-    if(event==='narration'){
-     const key=`${id}-n`;const existing=pending.find(m=>m.id===key);
-     if(existing)existing.text+=data.delta || '';else pending.push({id:key,speaker:route==='mina'?'ミナ':'語り手',text:data.delta || '',provisional:true,kind:route==='mina'?'mina':'narration'});
-    }else if(event==='dialogue'){
-     for(const d of data.dialogue || [])pending.push({id:`${id}-d${pending.length}`,speaker:d.speaker_id || d.speaker,text:d.text,lang:d.lang,kind:'npc'});
-    }else if(event==='automatic'){
-     pending.push(...messagesFrom([{response:data}]).map((m,i)=>({...m,id:`${id}-a${pending.length}-${i}`})));
-    }else if(event==='result'){
-     const result=object(data.result || data);pending.push(...messagesFrom([{response:result}]).map((m,i)=>({...m,id:`${id}-r${i}`})));
-     if(result.state){setSnapshot(api.normalize(result));gotState=true;setConnected(true);}
-    }
-    setMessages(m=>[...m.filter(x=>!x.id.startsWith(`${id}-n`)&&!x.id.startsWith(`${id}-d`)&&!x.id.startsWith(`${id}-r`)&&!x.id.startsWith(`${id}-a`)),...pending.map(x=>({...x}))]);
-   });
-   if(controller.signal.aborted)throw new DOMException('表示を停止しました','AbortError');
-   if(!gotState)throw new Error('応答が途中で終了しました。');
-   // Reconcile first. Even a 401 or offline failure here must leave the draft intact.
-   const current=reconciled ?? await refresh();
-   if(generation!==sessionGeneration.current || locked.current)return;
-   if(replacement || current.turns?.some(t=>!(snapshot.turns || []).some(p=>p.id===t.id)))setMessages(messagesFrom(current.turns || []));
-   if(!explicit){drafts.current[target]=completeDraft(drafts.current[target],submitted,preferences.retain);persistDrafts();if(recipientRef.current===target)setInput(drafts.current[target].text);}
-   if(replacement)setEditing(null);clearPending();setReceipt({id,status:'送信済み'});setNotice('送信済み · サーバーの記録を確認しました。');feedback();
-  }catch(e){
-   setReceipt({id,status:'確定状況を確認してください'});setUncertain(true);
-   if(locked.current)return;
-   setError(e instanceof DOMException && e.name==='AbortError'?'表示を停止しました。サーバー処理は取り消されません。「状態を確認」で確定状況を確認してください。':`${e instanceof Error?e.message:'応答を取得できませんでした。'} 下書きを保持しています。処理が確定した可能性があります。再送信の前に「状態を確認」を押してください。`);
-  }finally{operation.current=false;setBusy(false);abort.current=null;setPendingTurn(null);if(refocus && !locked.current && document.activeElement===textarea.current)textarea.current?.focus({preventScroll:true});}
- }
- function replay(turnId:number, text?:string){
-  if(operation.current || busy || uncertain || !connected)return;
-  const row=snapshot.turns?.find(t=>t.id===turnId);
-  if(!row?.can_rollback || (text!==undefined&&editing?.revision!==state.revision))return;
-  const needsConfirm=text!==undefined || snapshot.turns?.some(t=>t.id>turnId && !t.response?.warnings?.some((w:string)=>['gm_unavailable','gm_output_rejected'].includes(w)));
-  if(needsConfirm && !window.confirm('この発言の直前へ戻し、編集した内容でやり直します。この発言以降の会話と、所持金・時間・場所・記憶・学習・事業・世界などの変更がすべて消えます。続けますか？'))return;
-  void send(undefined,text ?? row.input,'gm',true,{turn_id:turnId,...(text===undefined?{}:{edit_input:text})});
- }
- function mina(){if(interview){if(timeouts!=null && timeouts>0)void send(undefined,'タイム','mina');}else{setTab('chat');chooseRecipient('mina');requestAnimationFrame(()=>textarea.current?.focus());}}
- function richText(message:Message) {return message.lang==='en' ? vocabularyWords(message.text).map((s,i)=>/^[A-Za-z]/.test(s)?<button className="word" key={i} aria-label={`${s} を語彙に保存`} onClick={()=>{setWord({term:s,context:message.text,speaker:message.speaker});setDefinition('');}}>{s}</button>:s):message.text;}
- function openPerson(p:Row){if(busy)return;setWord(null);setError('');setModal({kind:'person',data:p});}
- const cardPerson=modal?.kind==='person'?entities.find(e=>e.id===modal.data.id)||modal.data:null;
- const learn=learningRows(snapshot.learning_log || [],vocabulary).filter(r=>learningTab==='all'||(learningTab==='vocabulary'?['vocabulary','word'].includes(r.kind || r.type):r.kind===learningTab || r.type===learningTab));
- if(needsLogin)return <div className="login-page"><main className="login-card panel"><p className="eyebrow">DEALSOUL · 転生商人録</p><h1>ログイン</h1><p className="muted">アクセストークンを入力して、物語に戻ります。セッションは安全な Cookie で管理されます。</p><form onSubmit={e=>void signIn(e)}><label className="form-label" htmlFor="access-token">アクセストークン<input id="access-token" name="token" type="password" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={4096} required disabled={busy} autoFocus/></label><p className="muted">トークンはこの端末に保存されません。入力中の下書きは保持しています。</p>{input&&<button type="button" className="subtle" onClick={()=>void copyDraft()}>内容をコピー</button>}{loginError&&<p role="alert" className="banner error">{loginError}</p>}<button className="primary" disabled={busy}>{busy?'確認中…':'ログイン'}</button></form></main></div>;
- return <div className={`app ${tab==='chat'?'chat-page':''} ${preferences.reduced?'reduced-effects':''}`}><aside className="sidebar"><a className="brand" href="#" onClick={e=>{e.preventDefault();setTab('chat');}}><span className="brand-mark">D</span><span>DEALSOUL<small>転生商人録</small></span></a><div className="sidebar-caption">PORTO RIVA · EL DORA</div><nav aria-label="メインメニュー">{tabs.map(([id,label,icon])=><button key={id} className={tab===id?'active':''} onClick={()=>setTab(id)} aria-current={tab===id?'page':undefined}><span>{icon}</span><span className="desktop-label">{label}</span><span className="mobile-label">{id==='learn'?'学習':id==='people'?'人物':label}</span>{id==='deals'&&deals.some(d=>d.status==='proposed')&&<i/>}</button>)}</nav><div className="sidebar-bottom"><span className={connected?'online':'offline'}>{connected?'記録に接続済み':'未接続'}</span><p>物語を選ぶのは、あなた。</p></div></aside>
- <div className="workspace"><header className="statusbar" aria-label="現在のゲーム状態"><div className="mobile-brand">D<span>DEALSOUL</span></div><div><small>暦・時間</small><strong>{state.day!=null?`${state.day}日目`:'—'} <span>{({0:'朝',1:'昼',2:'夕',3:'夜'} as Row)[state.time_slot] || state.time_of_day || state.time_slot || '—'}</span></strong><div className="slot-pips" aria-label={adventure(snapshot).slot<0?'行動枠：未取得':`行動枠：${adventure(snapshot).slot+1} / 4`} >{[0,1,2,3].map(i=><i key={i} className={adventure(snapshot).slot===i?'current':adventure(snapshot).slot>i?'used':''}/>)}</div></div><div><small>所持金</small><strong className="gold">{money(state.cash ?? state.money ?? state.cash_copper)}</strong></div><div className="hud-location"><small>現在地</small><strong>{state.location || '未取得'}</strong></div><div className="due"><small>次の期日</small><strong>{nextDue?`${nextDue.due}日目 · ${nextDue.title || nextDue.name || 'Deal'}`:'記録なし'}</strong></div><div className="learning-hud"><small>学びのランク</small><strong>{adventure(snapshot).skills.length?`${adventure(snapshot).skills[0].domain || '分野未取得'} · Lv. ${adventure(snapshot).skills[0].level}`:'未取得'}</strong></div><button className="icon-button" aria-label="状態を再読込" disabled={busy} onClick={()=>void action(async()=>{await refresh(true);clearPending();setNotice('最新の記録を取得しました。');})}>↻</button></header>
- <main><div className="page-heading"><div><p className="eyebrow">THE MERCHANT'S CHRONICLE</p><h1>{tabs.find(t=>t[0]===tab)?.[1]}</h1><p className="subtitle">{tab==='chat'?`${state.location || state.current_location || '現在地未取得'} · ${interview?'金虎会の面談中':'あなたの言葉で、物語が動く。'}`:({ledger:'数字が語る、商いの現在地。',deals:'交わした言葉は、世界の掟になる。',people:'信用も、わだかまりも、ここに残る。',map:'知っている街から、まだ見ぬ世界へ。',learn:'経験を、次の判断に変える。',settings:'自分のペースで、旅を続ける。'} as Row)[tab]}</p></div><button className="subtle" disabled={busy} onClick={()=>{setModal({kind:'new'});setName('');setAck(false);setConfirm('');}}>新しい物語</button></div>
- {error&&<div role="alert" className="banner error">{error}<div className="error-actions"><button className="subtle" disabled={busy} onClick={()=>void action(async()=>{await refresh(true);clearPending();setNotice('最新の状態を確認しました。履歴を確認してから送信してください。');})}>状態を確認</button><button className="subtle" onClick={()=>void copyDraft()}>内容をコピー</button></div><button aria-label="エラーを閉じる" onClick={()=>setError('')}>×</button></div>}{(snapshot.gaps || []).map(g=><div className="banner" key={g}>{g}</div>)}{notice&&<div role="status" className="banner">{notice}<button aria-label="通知を閉じる" onClick={()=>setNotice('')}>×</button></div>}{reward&&<div className="reward-toast" role="status">✦ {reward}</div>}{breach&&<div className="banner error">破約印：{textOf(state.breach_mark || `${state.breach_until}日目まで`)}</div>}
- {tab==='chat'&&<div className="chat-layout"><section className="chat panel" aria-label="会話"><div className="chat-top"><span>◈ {interview?'金虎会 · 面談':'物語の記録'}</span><span>{!connected?'未接続':pendingTurn?pendingTurn.stage:busy?'記録を確認中…':'自由行動'}</span></div><div className="messages" ref={log} onScroll={e=>{chatScroll.current=e.currentTarget.scrollTop;follow.current=nearBottom(e.currentTarget);if(follow.current)setUnread(false);}} role="log" aria-live="off">{!messages.length&&<div className="welcome"><div className="harbor">◈</div><p className="eyebrow">A NEW LIFE, AN OPEN WORLD</p><h2>港の向こうに、<br/>あなたの商いがある。</h2><p>話す、歩く、考える。<br/>どんな一歩を踏み出すかは、あなた次第。</p><div className="opening-actions"><button className="primary" disabled={!connected} onClick={()=>fillDraft('この港での物語を始める。周囲の様子を教えて。','gm')}>物語を始める</button><button className="subtle" onClick={()=>fillDraft('まず街の様子と、行ける場所を見てみる。','gm')}>まず街を見る</button></div>{!connected&&<p className="muted">{loading?'記録を読み込んでいます…':'API に接続できません。再読込してください。'}</p>}</div>}{!snapshot.turns&&<p className="muted history-gap">この接続先から会話履歴を取得できません。</p>}{messages.map(m=><article className={`message ${m.kind || 'npc'}`} key={m.id} style={{'--speaker-hue':String([...m.speaker].reduce((a,c)=>a+c.charCodeAt(0),0)%360)} as React.CSSProperties}><ChatSpeaker message={m} entities={entities} busy={busy} openPerson={openPerson}/><div className="message-body">{richText(m)}</div>{m.kind==='player'&&m.turnId!=null&&<div className="turn-tools">{m.canRollback&&!editing?<button type="button" className="subtle" disabled={busy||uncertain||!connected} onClick={()=>{follow.current=false;setEditing({turnId:m.turnId!,text:m.text,revision:state.revision});}}>編集してやり直す</button>:<small>この発言には復元用の記録がないため、編集できません。</small>}{editing?.turnId===m.turnId&&<div className="turn-editor"><label>発言を編集<textarea aria-label="発言を編集" maxLength={4000} value={editing.text} disabled={busy} onChange={e=>setEditing({...editing,text:e.target.value})}/></label><p>確認後、この発言以降の会話とゲームの変更を消し、発言直前へ戻して再実行します。</p>{editing.revision!==state.revision&&<p role="status">状態が変わったため、この編集は送信できません。文章を控え、対象の発言を確認して編集し直してください。</p>}<button type="button" className="primary" disabled={busy||uncertain||!connected||!editing.text.trim()||editing.revision!==state.revision} onClick={()=>replay(m.turnId!,editing.text)}>確認してやり直す</button><button type="button" className="subtle" disabled={busy} onClick={()=>setEditing(null)}>キャンセル</button></div>}</div>}{m.failed&&<div className="failure-card">{m.canRollback?<><p>同じ入力で再試行します。以降の記録がある場合は、この発言の直前へ戻ります。</p><button type="button" className="subtle" disabled={busy||uncertain||!connected} onClick={()=>replay(m.turnId!)}>再実行</button></>:<small>復元用の記録がない古い失敗のため、安全に再実行できません。</small>}</div>}{m.id===`${pendingTurn?.id}-p`&&<small className="turn-status" title={`送信開始 ${pendingTurn?new Date(pendingTurn.started).toLocaleTimeString():''}`}>{pendingTurn?.stage} · {elapsed}秒</small>}{m.id===`${receipt?.id}-p`&&<small className="turn-status">{receipt?.status}</small>}</article>)}<div ref={end}/></div>{unread&&<button className="jump-response" onClick={()=>{follow.current=true;setUnread(false);if(log.current)log.current.scrollTop=log.current.scrollHeight;}}>↓ 新しい応答</button>}<form className="composer" onSubmit={e=>void send(e)}><div className="composer-top"><div className="segmented"><button type="button" className={recipient==='gm'?'selected':''} onClick={()=>chooseRecipient('gm')}>世界に話す</button><button type="button" className={recipient==='mina'?'selected':''} onClick={()=>chooseRecipient('mina')}>✧ ミナに相談</button></div>{interview&&<small>{timeouts==null?'タイム残数を取得できません':`タイム 残り${timeouts}回`}</small>}</div><label className="sr-only" htmlFor="message">行動や会話を入力</label><textarea maxLength={4000} ref={textarea} id="message" value={input} onChange={e=>editInput(e.target.value)} onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;}} enterKeyHint="enter" autoCapitalize="sentences" aria-describedby="composer-status" placeholder={recipient==='mina'?'ミナ、ちょっと相談したい。':'何を話しますか？ 何をしますか？'} rows={2} onKeyDown={e=>{if(e.key==='Enter'&&!composing.current&&!e.nativeEvent.isComposing&&e.keyCode!==229&&(e.ctrlKey||e.metaKey)){e.preventDefault();void send();}}}/><div className="composer-bottom"><small>{input.length>=3200?`${input.length} / 4000文字`:'Ctrl / ⌘ + Enter で送信'}</small>{pendingTurn&&<button type="button" className="subtle" onClick={()=>abort.current?.abort()}>表示を停止</button>}<button className="primary" disabled={busy || uncertain || !connected || !input.trim() || drafts.current[recipient].sent?.trim()===input.trim()}>{pendingTurn?'送信中…':'送信'}</button></div><div id="composer-status" className="composer-status" role="status" aria-live="polite">{pendingTurn?<>{pendingTurn.stage}<span aria-hidden="true"> · {elapsed}秒</span><span>（表示停止はサーバー処理を取り消しません）</span></>:receipt?.status || '下書きをこのタブに保持'}{storageWarning&&<span> 下書きを保存できません。再読込の前にコピーしてください。</span>}</div>{!busy&&input.trim()&&drafts.current[recipient].sent?.trim()===input.trim()&&<button type="button" className="subtle repeat-send" disabled={uncertain} onClick={()=>{if(window.confirm('同じ内容で、もう一度ゲームを進めますか？'))void send(undefined,undefined,recipient,true);}}>同じ内容をもう一度送る</button>}{settings.action_suggestions&&Array.isArray(state.suggestions)&&<div className="suggestions">{state.suggestions.map((s:string)=><button type="button" key={s} onClick={()=>fillDraft(s)}>{s}</button>)}</div>}</form></section><aside className="context-rail"><AdventureRecords snapshot={snapshot}/><Panel title="商人の手帳"><p className="eyebrow">TODAY</p><h3>{state.player_name || 'まだ名のない商人'}</h3><Fields data={{現在地:state.location || state.current_location || '未取得',モード:state.mode || '未取得'}}/><button className="text-button" onClick={()=>setTab('ledger')}>帳簿をひらく</button></Panel>{pitch&&<Panel title="金虎会の面談"><Fields data={{相手:entities.find(e=>e.id===pitch.tiger_id)?.name || pitch.tiger_id,計画:pitch.plan,回答済み:pitch.exchanges,タイム使用済み:pitch.timeouts_used}}/><p>回答は世界への会話から送信します。タイムは1面談2回までです。</p></Panel>}<Panel title="期日の覚え書き">{nextDue?<><p className="due-number">{nextDue.due}<small>日目</small></p><p>{nextDue.title || nextDue.name || 'Deal'}</p><button className="text-button" onClick={()=>setTab('deals')}>条項を確認</button></>:<Empty>期日の記録はまだありません。</Empty>}</Panel><div className="quiet-note">「Deal」は文言通りに執行される。<br/>選ぶ前に、言葉を読む。</div></aside></div>}
- {tab==='ledger'&&<><div className="metric-grid">{[['所持金',money(state.cash ?? state.money ?? state.cash_copper)],['事業',snapshot.ventures?`${snapshot.ventures.length} 件`:'未提供'],['有効な Deal',`${deals.filter(d=>['active','sealed'].includes(d.status)).length} 件`]].map(([k,v])=><div className="metric" key={k}><small>{k}</small><strong>{v}</strong></div>)}</div><div className="two-col">{[['income_statement','損益計算書'],['balance_sheet','貸借対照表'],['cash_flow','資金繰り表']].map(([key,title])=><Panel title={title} key={key}>{snapshot.financials?.[key]?<Fields data={object(snapshot.financials[key])}/>:<Empty>サーバーの確定済み財務データはまだありません。</Empty>}</Panel>)}<Panel title="事業指標"><Records rows={(snapshot.ventures || []).map(v=>({...v,...object(v.metrics_json || v.metrics)}))}/></Panel></div><Panel title="サーバーの財務集計"><Fields data={snapshot.financials || {状態:'未取得'}}/></Panel><Panel title="仕訳帳"><div className="table-scroll"><table><thead><tr><th>日付</th><th>摘要</th><th>借方</th><th>貸方</th><th>金額（銅）</th></tr></thead><tbody>{(snapshot.ledger || []).map((r,i)=><tr key={r.id || i}><td>{r.happened_day ?? r.day}</td><td>{r.description || r.memo}</td><td>{r.account} {r.debit}</td><td>{r.credit}</td><td>{r.amount ?? (r.debit || r.credit)}</td></tr>)}</tbody></table>{!snapshot.ledger?.length&&<Empty/>}</div></Panel><Panel title="在庫・相場"><Records rows={[...(snapshot.inventory || []),...(snapshot.market || [])]}/></Panel></>}
- {tab==='deals'&&<div className="deal-list">{!deals.length&&<Panel title="盟約の記録"><Empty/></Panel>}{[...deals].sort((a,b)=>(termsOf(a).due_day ?? Infinity)-(termsOf(b).due_day ?? Infinity)).map(d=>{const c=termsOf(d); return <Panel key={d.id} title={d.title || d.name || `Deal ${d.id}`} extra={<span className={`badge ${d.status}`}>{({proposed:'条項案',active:'成立済',sealed:'成立済',breached:'違約',completed:'履行済'} as Row)[d.status] || d.status}</span>}><div className="deal-meta">起草者：{textOf(d.drafter || d.drafter_id)} · 期日：{textOf(d.due_day || d.due_date || c.due_day)} </div><dl className="clauses">{clauses.map(([k,label])=><div key={k}><dt>{label}</dt><dd>{textOf(c[k] ?? d[k])}</dd></div>)}{Object.entries(c).filter(([k])=>!clauses.some(([key])=>key===k)).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{textOf(v)}</dd></div>)}</dl>{d.execution_status&&<Fields data={{執行状態:d.execution_status,義務の履行記録:d.obligations}}/>}{d.status==='proposed'&&breach&&<p>破約印がある間は誰も Deal を結んでくれません。</p>}{d.status==='proposed'&&!breach&&<button className="primary" disabled={busy||!connected} onClick={()=>{setModal({kind:'seal',data:d});setConfirm('');setAck(false);}}>Deal · 条項を確認して誓印へ</button>}</Panel>;})}</div>}
- {tab==='people'&&<Panel title="人物録"><p className="muted">会ったときに分かる範囲。人物を選ぶとカードが開きます。</p><div className="people-list public-people">{people.map(p=><button key={p.id} disabled={busy} aria-haspopup="dialog" onClick={()=>openPerson(p)}><Avatar person={p}/><span>{p.name}<small>{p.public_profile?.species || '未確認'} · {p.public_profile?.first_impression || '外見は未確認'}</small><small>人物カードを開く ↗</small></span></button>)}</div>{!people.length&&<Empty/>}</Panel>}
- {tab==='map'&&<><Panel title="ポルト・リーヴァ" extra={<span className="badge">発見した場所</span>}><div className="map"><div className="sea">ALBION SEA ~ ~ ~</div><div className="map-compass">N<br/>✣</div>{['丘の上','旧市街','下町','港区'].map((district,i)=><div className={`district d${i}`} key={district}><span>{['♜','◇','⌂','⚓'][i]}</span><h3>{district}</h3><small>{(state.location || '').includes(district)?'現在地':'ポルト・リーヴァ'}</small></div>)}</div><p className="muted">街区の概略図です。移動の日数と費用は、世界に話しかけて確認します。</p></Panel><Panel title="発見した場所"><p className="muted">現在地と、発見済みの場所を表示します。</p><div className="place-grid">{places.map(p=><article key={p.id}><h3>{p.name}</h3><Fields data={{地区:p.district || p.location,説明:p.description}}/><button className="subtle" disabled={busy||!connected} onClick={()=>{fillDraft(`${p.name}への道と、移動にかかる時間・費用を確認する`,'gm');}}>道を尋ねる</button></article>)}</div>{!places.length&&<Empty/>}</Panel></>}
- {tab==='learn'&&<><AdventureRecords snapshot={snapshot}/><div className="filter-tabs" aria-label="学習記録の種類">{[['all','すべて'],['vocabulary','語彙'],['concept','概念'],['correction','添削'],['review','復習'],['report','成長レポート']].map(([k,label])=><button key={k} className={learningTab===k?'selected':''} onClick={()=>setLearningTab(k)}>{label}</button>)}</div><p className="muted">語彙と学習の記録はサーバーの SQLite に保存され、セーブに含まれます。</p><Panel title="学びの記録" extra={<button className="subtle" disabled={busy||!connected} onClick={()=>void send(undefined,learningTab==='report'?'ミナ、成長レポートを見せて。':learningTab==='correction'?'ミナ、直近の英語を添削して。':'ミナ、これまでの学習内容から復習を1問出して。','mina')}>ミナと{learningTab==='report'?'振り返る':learningTab==='correction'?'添削する':'復習する'}</button>}><Records rows={learn} emptyText="この種類の学習記録はまだありません。"/></Panel>{legacyWords.length>0&&<Panel title="以前この端末に保存した語彙"><p>これらはまだ SQLite に含まれません。現在の物語に保存する語彙を選んでください。</p>{legacyWords.map((w,i)=><article key={i}><strong>{w.term}</strong><p>{w.context}</p><button disabled={busy||!connected} onClick={()=>void action(async()=>{await api.post('/vocabulary',{term:w.term,context:w.context || '',note:w.note || ''});const remaining=legacyWords.filter((_,j)=>j!==i);localStorage.setItem('dealsoul-vocabulary',JSON.stringify(remaining));setLegacyWords(remaining);await refresh();})}>この語彙を SQLite に保存</button></article>)}</Panel>}
- <Panel title="保存した語彙"><div className="records">{vocabulary.map(w=><article key={w.id}><h3>{w.term}</h3><p>{w.context}</p><p>{w.note}</p><button disabled={busy||!connected} onClick={()=>void action(async()=>{await api.deleteWord(w.id);await refresh();})}>語彙「{w.term}」を削除</button></article>)}</div>{!vocabulary.length&&<Empty/>}</Panel>
- <Panel title="復習の問題">{(snapshot.reviews || []).map(r=><form className="review-form" key={r.id} onSubmit={e=>{e.preventDefault();void action(async()=>{const result=await api.post(`/learning/review/${encodeURIComponent(r.id)}/answer`,{answer:reviewAnswers[r.id]});setReviewResults(s=>({...s,[r.id]:result.explanation}));await refresh();});}}><h3>{r.domain} · {r.due_day}日目{r.due_day>state.day?'（予習）':''}</h3><p>{r.prompt}</p><label className="form-label">回答<input maxLength={2000} value={reviewAnswers[r.id] || ''} onChange={e=>setReviewAnswers(s=>({...s,[r.id]:e.target.value}))}/></label><button disabled={busy||!connected||!reviewAnswers[r.id]?.trim()}>回答を確認</button></form>)}{Object.entries(reviewResults).map(([id,result])=><p role="status" key={id}>{textOf(result)}</p>)}{!snapshot.reviews?.length&&<Empty>復習待ちの問題はありません。</Empty>}</Panel>
- <Panel title="直近7日間の成長集計">{snapshot.report?<Fields data={snapshot.report}/>:<Empty>成長集計を取得できません。</Empty>}</Panel>
- <Panel title="分野別スキル"><div className="skill-grid">{(snapshot.skill_map || []).map((s,i)=><div key={s.id || i}><div><strong>{s.domain || s.skill || s.name}</strong><span>{typeof s.level==='number'?`Lv. ${s.level}`:'レベル未取得'}{typeof s.max_level==='number'?` / ${s.max_level}`:''}</span></div>{typeof s.level==='number'&&typeof s.max_level==='number'&&s.max_level>0&&<progress max={s.max_level} value={s.level} aria-label={`${s.domain || s.skill} レベル`}/>}<p>{textOf(s.evidence || s.evidence_json)}</p><small>最後の練習：{s.last_practiced_day ?? s.last_day ?? '—'}日目</small></div>)}</div>{!snapshot.skill_map?.length&&<Empty/>}</Panel><div className="two-col"><Panel title="思考の癖"><Records rows={snapshot.thinking_holes || []}/></Panel><Panel title="発見した課題"><Records rows={snapshot.needs || []}/></Panel></div></>}
- {tab==='settings'&&<div className="settings-layout"><InstallApp {...installApp}/>{sessionEnabled&&<Panel title="ログインセッション"><p>このブラウザーのセッションを終了します。</p><button className="subtle" disabled={busy} onClick={()=>void action(async()=>{await api.logout();resetDrafts();requireLogin();setLoginError('');})}>ログアウト</button></Panel>}<Panel title="学習と会話">{!snapshot.settings&&<p className="muted">この接続先から設定を取得できません。設定の変更は無効です。</p>}{[['action_suggestions','行動候補を表示','サーバーが返した候補を表示します。'],['reflection_enabled','自動振り返り','商談・交渉の後にミナと振り返ります。'],['english_correction','自動添削','英語の場面の後に表現を見直します。']].map(([key,label,description])=><label className="setting" key={key}><span><strong>{label}</strong><small>{description}</small></span><input type="checkbox" disabled={busy||!connected||settings[key]==null} checked={!!settings[key]} onChange={e=>void action(async()=>{const saved=await api.putSettings({[key]:e.target.checked});setSnapshot(s=>({...s,settings:saved}));setNotice('設定を保存しました。');})}/></label>)}<label className="setting"><span><strong>英語の難易度</strong><small>固定、または成長に合わせて自動調整。</small></span><select disabled={busy||!connected||!settings.english_difficulty} value={settings.english_difficulty || 'adaptive'} onChange={e=>void action(async()=>{const saved=await api.putSettings({english_difficulty:e.target.value});setSnapshot(s=>({...s,settings:saved}));setNotice('設定を保存しました。');})}><option value="adaptive">自動</option><option value="beginner">初級</option><option value="intermediate">中級</option><option value="advanced">上級</option></select></label><p className="muted">設定はサーバーに保存され、次の応答から適用されます。英語難易度は初級・中級・上級の3段階です。</p></Panel><Panel title="この端末での操作と演出">{([['retain','送信後も入力内容を残す','保持した内容の再送信には、専用ボタンでの確認が必要です。'],['feedback','触覚フィードバック','操作後の確定通知に短い振動を使います。対応端末のみ。音声は再生しません。'],['reduced','演出を控えめにする','登場・誓印・更新の動きを抑えます。OSの動きを減らす設定も尊重します。']] as const).map(([key,label,description])=><label className="setting client-setting" key={key}><span><strong>{label}</strong><small>{description}</small></span><input type="checkbox" checked={preferences[key]} onChange={e=>updatePreference(key,e.target.checked)}/></label>)}</Panel><Panel title="物語を保管する"><p>記録はサーバーの SQLite に保存されます。別の端末へ引き継ぐには、セーブファイルを保管してください。</p><div className="save-actions"><button className="primary" disabled={busy||!connected} onClick={()=>void action(async()=>{await api.downloadSave();setNotice('セーブのダウンロードを開始しました。');})}>SQLite をダウンロード</button><label className={`button subtle ${busy?'disabled':''}`}>SQLite を読み込む<input type="file" accept=".sqlite,.sqlite3,.db,application/vnd.sqlite3" disabled={busy} onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file){setModal({kind:'import',data:file});setAck(false);}}}/></label></div><button className="danger-link" disabled={busy} onClick={()=>{setModal({kind:'new'});setName('');setAck(false);setConfirm('');setAck(false);}}>新しいゲームを始める</button></Panel></div>}
- </main><footer>DEALSOUL <span>自由に商い、考え、学ぶ。</span></footer></div><button className="mina-button" disabled={busy||!connected||(interview&&(timeouts==null||timeouts===0))} onClick={mina}><span>✧</span>{interview?(timeouts==null?'タイム（残数未取得）':`タイム（残り ${timeouts}）`):'ミナを呼ぶ'}</button>
- <dialog ref={dialog} aria-label={cardPerson?'人物カード':'操作の確認'} aria-labelledby={cardPerson?'person-card-title':undefined} onCancel={e=>{if(busy||dialog.current?.querySelector('[aria-busy="true"]'))e.preventDefault();else closeModal();}} onClick={e=>{if(e.target===dialog.current)closeModal();}}><div className="dialog-content"><button className="dialog-close" aria-label="閉じる" disabled={busy} onClick={closeModal}>×</button>{cardPerson?<PersonCard key={cardPerson.id} person={cardPerson} draft={noteDrafts.current[`${scope.current}:${cardPerson.id}`]} onDraft={note=>{noteDrafts.current[`${scope.current}:${cardPerson.id}`]=note;}} disabled={busy||!connected} onSaved={note=>{delete noteDrafts.current[`${scope.current}:${cardPerson.id}`];setSnapshot(s=>({...s,entities:(s.entities||[]).map(e=>e.id===cardPerson.id?{...e,note}:e)}));}}>
- {cardPerson.tiger&&!interview&&<section><h3>金虎会への提案</h3><button disabled={busy||!connected||breach} onClick={()=>{setModal({kind:'pitch',data:cardPerson});setPlan('');}}>この虎に面談を申し込む</button></section>}
- <section><h3>思い出</h3>{(snapshot.memories||[]).filter(r=>r.npc_id===cardPerson.id).map((r,i)=><p key={r.id||i}>{r.day}日目 · {r.text}</p>)}</section>
- </PersonCard>:modal?.kind==='pitch'?<><h2>{modal.data.name}との面談</h2><p>希望額と計画を数字を含めて提示してください。</p><label className="form-label">計画<textarea rows={5} maxLength={20000} value={plan} onChange={e=>setPlan(e.target.value)}/></label><button className="primary" disabled={busy||!connected||breach||!/[0-9０-９]/.test(plan)} onClick={()=>void action(async()=>{const result=await api.post('/pitches',{tiger_id:modal.data.id,plan});setModal(null);setTab('chat');chooseRecipient('gm');if(result.opening)setMessages(m=>[...m,...messagesFrom([{id:crypto.randomUUID(),input:plan,response:result.opening}])]);await refresh();})}>この計画で面談を申し込む</button></>:word?<><p className="eyebrow">VOCABULARY · SQLite</p><p>サーバーの学習ノートに保存します。SQLite セーブに含まれます。</p><h2>{word.term}</h2><blockquote>{word.context}</blockquote><label className="form-label">意味・メモ（任意）<textarea maxLength={2000} value={definition} onChange={e=>setDefinition(e.target.value)} rows={3}/></label><button className="primary" disabled={busy||!connected} onClick={()=>void action(async()=>{await api.post('/vocabulary',{term:word.term,context:word.context,note:definition});setWord(null);await refresh();setNotice(`「${word.term}」を学習ノートに保存しました。`);})}>語彙に保存する</button></>:modal?.kind==='seal'?<><p className="eyebrow">THE COVENANT</p><h2>{modal.data.title || modal.data.name || 'Deal の確認'}</h2><p>誓印を押すと成立し、文言通りに執行されます。変更には全当事者が合意する新しい Deal が必要です。</p><dl className="clauses">{clauses.map(([key,label])=><div key={key}><dt>{label}</dt><dd>{textOf(termsOf(modal.data)[key] ?? modal.data[key])}</dd></div>)}{Object.entries(termsOf(modal.data)).filter(([k])=>!clauses.some(([key])=>key===k)).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{textOf(v)}</dd></div>)}</dl><label className="check-label"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/>全条項を読み、この Deal の成立に同意します。</label><label className="form-label">確認のため「Deal」と入力<input autoComplete="off" value={confirm} onChange={e=>setConfirm(e.target.value)}/></label><button className="seal-button" disabled={busy||!connected||breach||!ack||confirm!=='Deal'} onClick={()=>void action(async()=>{if(!ack||confirm!=='Deal'||breach)return;const result=await api.post(`/deals/${encodeURIComponent(modal.data.id)}/seal`,{confirmation:'Deal'});if(!result.deal || result.deal.state!=='sealed')throw new Error('成立を確認できません。再読込してください。');setSnapshot(api.normalize(result));setModal(null);setAck(false);setConfirm('');setStamped(true);setTimeout(()=>setStamped(false),2400);if(result.reflection)setMessages(m=>[...m,...messagesFrom([{id:crypto.randomUUID(),response:result.reflection}])]);await refresh();})}>Deal · 誓印を押す</button></>:modal?.kind==='new'?<><p className="eyebrow">A NEW BEGINNING</p><h2>あなたの名前は？</h2><p>現在の記録を置き換え、新しい物語を始めます。必要なら先に設定からセーブをダウンロードしてください。</p><label className="form-label">主人公の名前<input maxLength={80} value={name} onChange={e=>setName(e.target.value)} placeholder="商人の名前"/></label><label className="check-label"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/>現在の記録の置き換えに同意します。</label><button className="primary" disabled={busy||!name.trim()||!ack} onClick={()=>void action(async()=>{if(!ack||!name.trim())return;const result=await api.post('/new-game',{player_name:name.trim()});setSnapshot(api.normalize(result));setConnected(true);setMessages(messagesFrom(result.state?.turns || []));setReviewAnswers({});setReviewResults({});resetDrafts();chatScroll.current=0;follow.current=true;setModal(null);setAck(false);setTab('chat');await refresh(true);})}>物語を始める</button></>:modal?.kind==='import'?<><h2>セーブを読み込む</h2><p>{modal.data.name}（{Math.ceil(modal.data.size/1024)} KB）</p><p>サーバーの現在の記録を、このファイルで置き換えます。</p><label className="check-label"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/>現在の記録を置き換えます。</label><button className="primary" disabled={busy||!ack} onClick={()=>void action(async()=>{if(!ack)return;const result=await api.importSave(modal.data);setSnapshot(api.normalize(result));setConnected(true);setMessages(messagesFrom(result.state?.turns || []));setReviewAnswers({});setReviewResults({});resetDrafts();chatScroll.current=0;follow.current=true;setModal(null);setAck(false);setTab('chat');await refresh(true);setNotice('セーブを読み込みました。');})}>読み込んで再開</button></>:null}{error&&<p className="dialog-error" role="alert">{error}</p>}</div></dialog>{stamped&&<div className="stamp-overlay" role="status"><div className="stamp">DEAL<small>盟約成立</small></div></div>}</div>;
+  const game = useGame();
+  const { snapshot, busy, connected, canSend } = game;
+  const state = snapshot.state, entities = snapshot.entities || [];
+  const [tab, setTab] = useState<Tab>('story');
+  const [modal, setModal] = useState<ModalState>(null);
+  const [prologue, setPrologue] = useState(false);
+  const [dayCard, setDayCard] = useState<{ day: number; slot: number; cashBefore: number; cashAfter: number } | null>(null);
+  const [toast, setToast] = useState<{ id: number; node: React.ReactNode } | null>(null);
+  const [stamp, setStamp] = useState(false);
+  const prev = useRef<Row | null>(null);
+  const place = entities.find(e => e.id === state.location_id);
+  const fresh = !(snapshot.turns || []).length;
+
+  // Prologue once per game, shown automatically on a fresh save.
+  const scopeKey = `dealsoul-prologue:${state.id ?? ''}:${state.created_at ?? ''}`;
+  useEffect(() => { if (state.created_at && fresh && state.player_name !== '名無し') { try { if (!localStorage.getItem(scopeKey)) setPrologue(true); } catch { /* ignore */ } } }, [state.created_at]);
+  const endPrologue = () => { setPrologue(false); try { localStorage.setItem(scopeKey, '1'); } catch { /* ignore */ } };
+
+  // Feedback on state changes: day transition card and money toast.
+  useEffect(() => {
+    const p = prev.current; prev.current = state;
+    if (!p || p.created_at !== state.created_at || state.day == null) return;
+    const done = (o: Row) => new Set((o?.chapters || []).flatMap((c: Row) => c.steps.filter((x: Row) => x.done).map((x: Row) => x.label)));
+    const was = done(p.objectives), now = [...done(state.objectives)].filter(l => !was.has(l));
+    if (now.length) setToast({ id: Date.now(), node: <span className="goal-toast">🎯 目標達成！ {now.join('・')}</span> });
+    if (state.day > p.day) setDayCard({ day: state.day, slot: state.slot, cashBefore: p.cash, cashAfter: state.cash });
+    else if (state.cash !== p.cash && !now.length) { const d = state.cash - p.cash; setToast({ id: Date.now(), node: <span className={d > 0 ? 'up' : 'down'}>{d > 0 ? '＋' : '－'}<Coins value={Math.abs(d)} /></span> }); }
+  }, [state.revision, state.day, state.cash]);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 2600); return () => clearTimeout(t); }, [toast?.id]);
+
+  // Desktop shortcuts: 1-4 pick a suggested action when not typing.
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (tab !== 'story' || modal || prologue || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target as HTMLElement; if (/INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
+      const n = Number(e.key); const c = latestChoices(snapshot.turns)[n - 1];
+      if (c && canSend) { e.preventDefault(); void game.send(c.input, 'gm'); }
+    };
+    window.addEventListener('keydown', key); return () => window.removeEventListener('keydown', key);
+  }, [tab, modal, prologue, snapshot.turns, canSend]);
+
+  const act = (input: string, target: Target = 'gm') => { setTab('story'); setModal(null); void game.send(input, target); };
+  const go = (name: string) => act(`${name}へ移動する`);
+  const openPerson = (id: string) => setModal({ kind: 'person', id });
+
+  if (game.needsLogin) return <Login game={game} />;
+  if (game.loading || (!connected && state.day == null && !game.error)) return <div className="title-screen splash" style={{ backgroundImage: `url(${art('story_title')})` }}><div className="title-card"><h1 className="logo">DEALSOUL<small>転生商人録</small></h1><p className="tagline"><span className="quill inline" aria-hidden="true"><i /><i /><i /></span> 記録を読み込んでいます…</p></div></div>;
+  if (!connected && state.day == null) return <div className="title-screen" style={{ backgroundImage: `url(${art('story_title')})` }}><div className="title-card"><h1 className="logo">DEALSOUL<small>転生商人録</small></h1><p className="banner error">{game.error || 'サーバーに接続できません。'}</p><button className="btn primary big" onClick={() => location.reload()}>再読み込み</button></div></div>;
+  if (!game.loading && connected && fresh && state.player_name === '名無し') return <Title game={game} onStarted={() => { setTab('story'); setPrologue(true); }} />;
+
+  const nextDue = nextDeadline(snapshot);
+  const proposed = (snapshot.deals || []).filter(d => d.status === 'proposed').length;
+  const breach = hasBreach(state);
+
+  return <div className={`app tab-${tab} ${game.preferences.reduced ? 'reduced' : ''}`}>
+    <nav className="rail" aria-label="メインメニュー">
+      <div className="brand"><img src={art('npc_mina')} alt="" /><span>DEALSOUL<small>転生商人録</small></span></div>
+      {TABS.map(t => <button key={t.id} className={tab === t.id ? 'on' : ''} aria-current={tab === t.id ? 'page' : undefined} onClick={() => setTab(t.id)}>
+        <span className="ico" aria-hidden="true">{t.icon}</span><span className="lbl">{t.label}</span>{t.id === 'business' && proposed > 0 && <i className="dot" />}
+      </button>)}
+      <button className={`settings-btn ${tab === 'settings' ? 'on' : ''}`} onClick={() => setTab('settings')}><span className="ico" aria-hidden="true">⚙️</span><span className="lbl">設定</span></button>
+    </nav>
+
+    <div className="main">
+      <header className="hud" aria-label="現在の状況">
+        <div className="hud-time"><span className="slot-ico" aria-hidden="true">{['🌅', '☀️', '🌇', '🌙'][state.slot ?? 0]}</span><b>{state.day ?? '—'}日目</b><span>{SLOT_NAMES[state.slot ?? 0]}</span>
+          <span className="pips" aria-label={`今日の時間帯 ${(state.slot ?? 0) + 1}/4`}>{[0, 1, 2, 3].map(i => <i key={i} className={i < (state.slot ?? 0) ? 'used' : i === state.slot ? 'now' : ''} />)}</span></div>
+        <div className="hud-cash"><Coins value={state.cash} /></div>
+        {state.objectives?.goal && <button className={`hud-debt ${state.objectives.goal.days_left <= 14 ? 'urgent' : ''}`} onClick={() => setTab('goals')} aria-label={`返済まであと${state.objectives.goal.days_left}日`}>⏳ 返済まで<b>{state.objectives.goal.days_left}</b>日</button>}
+        <button className="hud-gear" aria-label="設定" onClick={() => setTab('settings')}>⚙️</button>
+      </header>
+
+      {(game.error || game.notice || breach || !connected && !game.loading) && <div className="banners">
+        {!connected && !game.loading && <div className="banner error">サーバーに接続できません。<button className="btn small" onClick={() => void game.check()}>再接続</button></div>}
+        {game.error && <div className="banner error" role="alert"><span>{game.error}</span><button className="btn small" disabled={busy} onClick={() => void game.check()}>状態を確認</button><button className="x" aria-label="閉じる" onClick={() => game.setError('')}>×</button></div>}
+        {game.notice && <div className="banner" role="status"><span>{game.notice}</span><button className="x" aria-label="閉じる" onClick={() => game.setNotice('')}>×</button></div>}
+        {breach && <div className="banner error">⚠ 破約印：{state.breach_until}日目まで、誰もDealを結んでくれません。</div>}
+      </div>}
+
+      <main className="content">
+        {tab === 'story' && <div className="story-layout">
+          <Story game={game} place={place} onPerson={openPerson} onWord={w => setModal({ kind: 'word', data: w })} onGoals={() => setTab('goals')}
+            onQuick={id => setModal(id === 'move' ? { kind: 'move' } : { kind: 'time' })} />
+          <aside className="side">
+            <DebtCard state={state} />
+            {state.objectives?.current && <section className="card now-mini">
+              <p className="eyebrow">🎯 いまの目標</p><h3>{state.objectives.current.label}</h3><p className="muted">「{state.objectives.current.hint}」</p>
+              <div className="row"><button className="btn primary small" disabled={!canSend} onClick={() => act(state.objectives.current.hint)}>やってみる</button><button className="btn ghost small" onClick={() => setTab('goals')}>道しるべ</button></div>
+            </section>}
+            {nextDue && <section className="card"><p className="eyebrow">📅 次の期日</p><h3>{nextDue.due}日目</h3><p className="muted">{nextDue.title}</p></section>}
+            <section className="card"><p className="eyebrow">👥 知り合い</p>
+              <div className="face-row">{knownPeople(game).map(p => <button key={p.id} onClick={() => openPerson(p.id)} title={p.name}><Portrait id={p.id} name={p.name} size={40} /></button>)}</div></section>
+          </aside>
+        </div>}
+        {tab === 'goals' && <Page title="道しるべ" sub="借金返済までの道のり"><Goals game={game} onTry={i => act(i)} /></Page>}
+        {tab === 'business' && <Page title="商い" sub="お金・Deal・帳簿・事業"><Business game={game} onSeal={d => setModal({ kind: 'seal', data: d })} /></Page>}
+        {tab === 'people' && <Page title="人物と地図" sub="出会った人、知っている場所"><People game={game} onPerson={openPerson} onGo={go} /></Page>}
+        {tab === 'notes' && <Page title="学習ノート" sub="商いの中で身についたこと"><Notes game={game} onAsk={i => act(i, 'mina')} /></Page>}
+        {tab === 'settings' && <Page title="設定"><Settings game={game} onNew={() => setModal({ kind: 'new' })} onImport={f => setModal({ kind: 'import', file: f })} onPrologue={() => setPrologue(true)} /></Page>}
+      </main>
+    </div>
+
+    <nav className="tabbar" aria-label="メインメニュー">
+      {TABS.map(t => <button key={t.id} className={tab === t.id ? 'on' : ''} aria-current={tab === t.id ? 'page' : undefined} onClick={() => setTab(t.id)}>
+        <span className="ico" aria-hidden="true">{t.icon}</span><span>{t.label}</span>{t.id === 'business' && proposed > 0 && <i className="dot" />}
+      </button>)}
+    </nav>
+
+    <Modal open={!!modal} onClose={() => setModal(null)} label="ダイアログ" locked={busy && modal?.kind !== 'person'} wide={modal?.kind === 'seal' || modal?.kind === 'person'}>
+      {modal?.kind === 'person' && <PersonModal game={game} id={modal.id} onPitch={p => setModal({ kind: 'pitch', data: p })} />}
+      {modal?.kind === 'word' && <WordModal game={game} word={modal.data} close={() => setModal(null)} />}
+      {modal?.kind === 'seal' && <SealModal game={game} deal={modal.data} close={() => setModal(null)} onSealed={() => { setStamp(true); setTimeout(() => setStamp(false), 2200); }} />}
+      {modal?.kind === 'new' && <NewGame game={game} close={() => { setModal(null); setTab('story'); setPrologue(true); }} />}
+      {modal?.kind === 'import' && <ImportModal game={game} file={modal.file} close={() => { setModal(null); setTab('story'); }} />}
+      {modal?.kind === 'pitch' && <PitchModal game={game} tiger={modal.data} close={() => { setModal(null); setTab('story'); }} />}
+      {modal?.kind === 'move' && <MoveSheet game={game} go={go} />}
+      {modal?.kind === 'time' && <TimeSheet game={game} close={() => setModal(null)} />}
+    </Modal>
+
+    {prologue && <Prologue onDone={endPrologue} />}
+    {dayCard && <div className="daycard" role="dialog" aria-label="新しい日" onClick={() => setDayCard(null)}>
+      <div className="daycard-inner">
+        <p className="eyebrow">A NEW DAY</p><h2>{dayCard.day}日目</h2><p className="daycard-slot">{SLOT_NAMES[dayCard.slot]}になった</p>
+        <dl><div><dt>所持金</dt><dd><Coins value={dayCard.cashAfter} />{dayCard.cashAfter !== dayCard.cashBefore && <small className={dayCard.cashAfter > dayCard.cashBefore ? 'up' : 'down'}>（{dayCard.cashAfter > dayCard.cashBefore ? '+' : '−'}{Math.abs(dayCard.cashAfter - dayCard.cashBefore)}銅）</small>}</dd></div>
+          {state.objectives?.goal && <div><dt>返済まで</dt><dd><b>{state.objectives.goal.days_left}</b>日 · 必要 <Coins value={state.objectives.goal.amount} /></dd></div>}</dl>
+        <button className="btn primary">続ける</button>
+      </div>
+    </div>}
+    {toast && <div className="money-toast" key={toast.id} role="status">{toast.node}</div>}
+    {stamp && <div className="stamp-overlay" role="status"><div className="stamp">DEAL<small>盟約成立</small></div></div>}
+  </div>;
 }
 
-function AdventureRecords({snapshot}:{snapshot:Snapshot}) {const {skills}=adventure(snapshot);return <Panel title="冒険の記録"><p className="eyebrow">MERCHANT’S JOURNAL</p><div className="rank-records">{skills.length?skills.slice(0,3).map((s,i)=><div key={i}><span>✧ {s.domain || s.name || '分野未取得'}</span><strong>記録 Lv. {s.level}</strong></div>):<p className="muted">学びのランク：未取得</p>}</div><div className="milestones">{milestones(snapshot).map(m=><article key={m.id} className={m.unlocked?'unlocked':'locked'}><span aria-hidden="true">{m.unlocked?'✦':'◇'}</span><div><strong>{m.title}</strong><small>{m.unlocked?'記録済み':'未解放 · 確認できる記録なし'}</small></div></article>)}</div></Panel>;}
+function Page({ title, sub, children }: { title: string; sub?: string; children: React.ReactNode }) {
+  return <div className="page"><header className="page-head"><h1>{title}</h1>{sub && <p>{sub}</p>}</header>{children}</div>;
+}
+
+function Login({ game }: { game: ReturnType<typeof useGame> }) {
+  const submit = (e: FormEvent<HTMLFormElement>) => { e.preventDefault(); const f = e.currentTarget.elements.namedItem('token') as HTMLInputElement; const t = f.value; f.value = ''; void game.signIn(t); };
+  return <div className="title-screen" style={{ backgroundImage: `url(${art('story_title')})` }}><form className="title-card" onSubmit={submit}>
+    <h1 className="logo">DEALSOUL<small>転生商人録</small></h1>
+    <label className="field">アクセストークン<input name="token" type="password" autoComplete="off" autoCapitalize="none" spellCheck={false} required disabled={game.busy} autoFocus /></label>
+    {game.loginError && <p className="banner error" role="alert">{game.loginError}</p>}
+    <button className="btn primary big" disabled={game.busy}>{game.busy ? '確認中…' : 'ログイン'}</button>
+  </form></div>;
+}
+
+function Title({ game, onStarted }: { game: ReturnType<typeof useGame>; onStarted: () => void }) {
+  const [name, setName] = useState('');
+  return <div className="title-screen" style={{ backgroundImage: `url(${art('story_title')})` }}>
+    <form className="title-card" onSubmit={e => { e.preventDefault(); if (!name.trim()) return; void game.action(async () => { const r = await api.post('/new-game', { player_name: name.trim() }); game.setSnapshot(api.normalize(r)); game.resetDrafts(); await game.refresh(true); onStarted(); }); }}>
+      <h1 className="logo">DEALSOUL<small>転生商人録</small></h1>
+      <p className="tagline">言葉ひとつで、運命が決まる街。<br />90日で借金を返せ。</p>
+      <label className="field">あなたの名前<input value={name} maxLength={80} onChange={e => setName(e.target.value)} placeholder="例：レン" autoFocus /></label>
+      <button className="btn primary big" disabled={game.busy || !name.trim()}>物語を始める</button>
+      {game.error && <p className="banner error">{game.error}</p>}
+    </form>
+  </div>;
+}
+
+const noteDrafts = new Map<string, string>();
+function PersonModal({ game, id, onPitch }: { game: ReturnType<typeof useGame>; id: string; onPitch: (p: Row) => void }) {
+  const s = game.snapshot, person = (s.entities || []).find(e => e.id === id);
+  if (!person) return <Empty title="人物が見つかりません" />;
+  const r = (s.player_relations || []).find((x: Row) => x.npc_id === id) || {};
+  const memories = (s.memories || []).filter((m: Row) => m.npc_id === id);
+  const interview = (s.pitch_sessions || []).length > 0;
+  return <PersonCard person={person} disabled={game.busy || !game.connected} draft={noteDrafts.get(id)} onDraft={n => noteDrafts.set(id, n)}
+    onSaved={note => { noteDrafts.delete(id); game.setSnapshot(x => ({ ...x, entities: (x.entities || []).map(e => e.id === id ? { ...e, note } : e) })); }}>
+    {id !== 'mina' && <section className="relations"><h3>あなたとの関係</h3>{RELATIONS.map(([k, l]) => { const v = Number(r[k] ?? 0); return <div key={k} className="rel"><span>{l}</span><div className="rel-bar"><i className={v < 0 ? 'neg' : ''} style={{ width: `${Math.min(100, Math.abs(v) * 5)}%` }} /></div><b>{v}</b></div>; })}</section>}
+    {memories.length > 0 && <section><h3>思い出</h3><ul className="memories">{memories.map((m: Row) => <li key={m.id}><small>{m.day}日目</small>{m.text}</li>)}</ul></section>}
+    {person.tiger && !interview && <section><h3>金虎会への提案</h3><p className="muted">数字を含む事業計画を持っていこう。3つの質問のあとに審査されます。</p><button className="btn primary" disabled={!game.canSend || hasBreach(s.state)} onClick={() => onPitch(person)}>面談を申し込む</button></section>}
+  </PersonCard>;
+}
+
+function WordModal({ game, word, close }: { game: ReturnType<typeof useGame>; word: Row; close: () => void }) {
+  const [note, setNote] = useState('');
+  return <div className="word-modal"><p className="eyebrow">単語帳に保存</p><h2 className="big-word">{word.term}</h2><blockquote>{word.context}</blockquote>
+    <label className="field">意味・メモ（任意）<input value={note} maxLength={2000} onChange={e => setNote(e.target.value)} placeholder="例：積み荷" /></label>
+    <button className="btn primary big" disabled={game.busy} onClick={() => void game.action(async () => { await api.post('/vocabulary', { term: word.term, context: word.context, note }); await game.refresh(); game.setNotice(`「${word.term}」を単語帳に保存しました。`); close(); })}>保存する</button></div>;
+}
+
+function SealModal({ game, deal, close, onSealed }: { game: ReturnType<typeof useGame>; deal: Row; close: () => void; onSealed: () => void }) {
+  const [ack, setAck] = useState(false), [confirm, setConfirm] = useState('');
+  const c = termsOf(deal), entities = game.snapshot.entities || [], breach = hasBreach(game.snapshot.state);
+  return <div className="seal-modal"><p className="eyebrow">📜 契約院 · 誓印の確認</p><h2>{deal.title || c.title || 'Deal'}</h2>
+    <p className="info-note">誓印を押すと成立し、<b>文言通りに自動で執行</b>されます。変更には全員が合意する新しいDealが必要です。</p>
+    <dl className="clauses">{CLAUSES.map(([k, l]) => <div key={k}><dt>{l}</dt><dd className={(c[k] ?? deal[k]) == null ? 'none' : ''}>{clauseText(k, c[k] ?? deal[k], entities)}</dd></div>)}</dl>
+    <label className="check"><input type="checkbox" checked={ack} onChange={e => setAck(e.target.checked)} />全ての条項を読み、成立に同意します</label>
+    <label className="field"><span>確認のため <b>Deal</b> と入力</span><input autoComplete="off" value={confirm} onChange={e => setConfirm(e.target.value)} placeholder="Deal" /></label>
+    <button className="btn seal big" disabled={game.busy || !game.connected || breach || !ack || confirm !== 'Deal'} onClick={() => void game.action(async () => {
+      const r = await api.post(`/deals/${encodeURIComponent(deal.id)}/seal`, { confirmation: 'Deal' });
+      if (!r.deal || r.deal.state !== 'sealed') throw new Error('成立を確認できません。状態を確認してください。');
+      close(); onSealed(); await game.refresh(true);
+    })}>{game.busy ? '契約院で登記中…（ミナの振り返りを待っています）' : '誓印を押す'}</button></div>;
+}
+
+function NewGame({ game, close }: { game: ReturnType<typeof useGame>; close: () => void }) {
+  const [name, setName] = useState(''), [ack, setAck] = useState(false);
+  return <div><p className="eyebrow">新しい物語</p><h2>あなたの名前は？</h2><p className="muted">今の記録は置き換わります。残したい場合は先に設定からセーブをダウンロードしてください。</p>
+    <label className="field">主人公の名前<input maxLength={80} value={name} onChange={e => setName(e.target.value)} /></label>
+    <label className="check"><input type="checkbox" checked={ack} onChange={e => setAck(e.target.checked)} />今の記録を置き換えることに同意します</label>
+    <button className="btn primary big" disabled={game.busy || !name.trim() || !ack} onClick={() => void game.action(async () => { const r = await api.post('/new-game', { player_name: name.trim() }); game.setSnapshot(api.normalize(r)); game.setMessages([]); game.resetDrafts(); await game.refresh(true); close(); })}>はじめる</button></div>;
+}
+
+function ImportModal({ game, file, close }: { game: ReturnType<typeof useGame>; file: File; close: () => void }) {
+  const [ack, setAck] = useState(false);
+  return <div><h2>セーブを読み込む</h2><p>{file.name}（{Math.ceil(file.size / 1024)} KB）</p><p className="muted">サーバーの今の記録を、このファイルで置き換えます。</p>
+    <label className="check"><input type="checkbox" checked={ack} onChange={e => setAck(e.target.checked)} />置き換えに同意します</label>
+    <button className="btn primary big" disabled={game.busy || !ack} onClick={() => void game.action(async () => { const r = await api.importSave(file); game.setSnapshot(api.normalize(r)); game.resetDrafts(); await game.refresh(true); game.setNotice('セーブを読み込みました。'); close(); })}>読み込んで再開</button></div>;
+}
+
+function PitchModal({ game, tiger, close }: { game: ReturnType<typeof useGame>; tiger: Row; close: () => void }) {
+  const [plan, setPlan] = useState('');
+  return <div><div className="pitch-head"><Portrait id={tiger.id} name={tiger.name} size={64} /><div><p className="eyebrow">金虎会 · 面談</p><h2>{tiger.name}</h2></div></div>
+    <p className="muted">希望額と事業計画を、<b>数字を入れて</b>書いてください。相手から3つの質問が来ます。面談中は「ミナ」に2回までタイムを取れます。</p>
+    <label className="field">事業計画<textarea rows={6} maxLength={20000} value={plan} onChange={e => setPlan(e.target.value)} placeholder="例：港の荷役向けに在庫記録盤を月額銀3で貸す。初期費用は銀40、20件契約で…" /></label>
+    <button className="btn primary big" disabled={!game.canSend || !/[0-9０-９]/.test(plan)} onClick={() => void game.action(async () => { const r = await api.post('/pitches', { tiger_id: tiger.id, plan }); if (r.opening) game.setMessages(m => [...m, ...messagesFrom([{ id: crypto.randomUUID(), input: plan, response: r.opening }])]); await game.refresh(true); close(); })}>この計画で面談に臨む</button></div>;
+}
+
+function MoveSheet({ game, go }: { game: ReturnType<typeof useGame>; go: (name: string) => void }) {
+  const s = game.snapshot, entities = s.entities || [];
+  const places = entities.filter(e => e.kind === 'place' && !DISTRICTS.some(d => d.id === e.id) && e.id !== s.state.location_id);
+  return <div className="move-sheet"><p className="eyebrow">🧭 どこへ行く？</p>
+    <div className="move-grid">{DISTRICTS.filter(d => d.id !== s.state.location_id).map(d => <button key={d.id} className="move-card" disabled={!game.canSend} onClick={() => go(d.name)} style={{ backgroundImage: `url(${art(`scene_${d.id}`)})` }}><span><b>{d.icon} {d.name}</b><small>{d.blurb}</small></span></button>)}</div>
+    {places.length > 0 && <><h3>知っている場所</h3><div className="move-list">{places.map(p => <button key={p.id} className="btn" disabled={!game.canSend} onClick={() => go(p.name)}>{p.name}</button>)}</div></>}
+    <p className="muted">行きたい店の種類が決まっているなら、入力欄に「港区で安い食堂を探す」のように書いてもOK。</p></div>;
+}
+
+function TimeSheet({ game, close }: { game: ReturnType<typeof useGame>; close: () => void }) {
+  const slot = game.snapshot.state.slot ?? 0;
+  const run = (cost: number) => { void game.advance(cost).then(close); };
+  return <div><p className="eyebrow">⏳ 時間を進める</p><h2>少し休む？</h2><p className="muted">時間を進めると、相場・事業・契約の期日などが動きます。日付が変わると家賃や利息の計算も行われます。</p>
+    <div className="time-options">
+      <button className="btn big" disabled={!game.canSend} onClick={() => run(1)}>次の時間帯へ<small>{SLOT_NAMES[slot]} → {SLOT_NAMES[(slot + 1) % 4]}</small></button>
+      <button className="btn big" disabled={!game.canSend} onClick={() => run(4 - slot)}>今日はもう寝る<small>翌朝まで進む</small></button>
+    </div>{game.busy && <div className="thinking"><div className="quill" aria-hidden="true"><i /><i /><i /></div><div><strong>時間が流れています…</strong><p className="tip">街の相場や人々の暮らしが動いています。少し待ってね。</p></div></div>}</div>;
+}

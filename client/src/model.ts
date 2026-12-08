@@ -53,3 +53,25 @@ export function adventure(snapshot:import('./types.ts').Snapshot) {
  const skills=(snapshot.skill_map || []).filter(s=>typeof s.level==='number' && Number.isFinite(s.level));
  return {slot,skills};
 }
+
+export interface Choice { label: string; input: string; kind?: string }
+/** The latest committed GM turn's suggested actions (advisory; never applied automatically). */
+export function latestChoices(turns: Row[] = []): Choice[] {
+ for (let i = turns.length - 1; i >= 0; i--) {
+  const t = turns[i], r = object(t.response ?? t.response_json);
+  if (t.route !== 'gm' || r.automatic) continue;
+  if (r.warnings?.some((w: string) => ['gm_unavailable', 'gm_output_rejected'].includes(w))) return [];
+  return Array.isArray(r.choices) ? r.choices.filter((c: Row) => c && typeof c.label === 'string' && typeof c.input === 'string') : [];
+ }
+ return [];
+}
+/** NPCs who spoke in the most recent world turn: treated as "here now" for the scene. */
+export function presentNpcIds(turns: Row[] = []): string[] {
+ for (let i = turns.length - 1; i >= 0; i--) {
+  const t = turns[i], r = object(t.response ?? t.response_json);
+  if (t.route === 'mina') continue;
+  const ids = (r.dialogue || []).map((d: Row) => d.speaker_id).filter((id: string) => id && id !== 'mina');
+  return [...new Set<string>(ids)];
+ }
+ return [];
+}
