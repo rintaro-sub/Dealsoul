@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+!*/.env.example
+*.log
+*.pid
+access-token.txt
+codex-*
+live*.json
+mina-live.json
+server/data/
+.DS_Store

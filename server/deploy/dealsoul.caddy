@@ -1,0 +1,10 @@
+# Replacement for the existing Dealsoul snippet in the HTTPS virtual host.
+# Keep Node bound to loopback; DEALSOUL_TRUST_PROXY=1, DEALSOUL_BASE_PATH=/dealsoul.
+redir /dealsoul /dealsoul/ 308
+handle /dealsoul/* {
+    uri strip_prefix /dealsoul
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:3000 {
+        header_up X-Forwarded-Proto https
+    }
+}

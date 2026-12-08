@@ -1,0 +1,43 @@
+{
+  "name": "dealsoul-client",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node node_modules/vite/bin/vite.js --host 127.0.0.1",
+    "build": "node scripts/build.mjs",
+    "test": "node --experimental-strip-types --test --test-isolation=none test/client.test.mjs test/pwa.test.mjs",
+    "test:contract": "node --experimental-strip-types test/server-contract.mjs",
+    "qa:dom": "node test/dom-check.cjs && node test/ux-dom.cjs && node test/people-dom.cjs && node test/mobile-reconcile-dom.cjs && node test/retry-rollback-dom.cjs"
+  },
+  "dependencies": {
+    "react": "file:vendor/react-19.3.0.tgz",
+    "react-dom": "file:vendor/react-dom-19.3.0.tgz",
+    "scheduler": "file:vendor/scheduler-0.28.0.tgz"
+  },
+  "devDependencies": {
+    "@oxc-project/types": "file:vendor/oxc-project-types-0.150.0.tgz",
+    "@rolldown/binding-linux-arm64-gnu": "file:vendor/rolldown-binding-linux-arm64-gnu-1.2.9.tgz",
+    "@rolldown/pluginutils": "file:vendor/rolldown-pluginutils-1.0.1.tgz",
+    "@types/react": "file:vendor/types-react-19.3.0.tgz",
+    "@types/react-dom": "file:vendor/types-react-dom-19.3.0.tgz",
+    "@typescript/typescript-linux-arm64": "file:vendor/typescript-typescript-linux-arm64-7.0.2.tgz",
+    "csstype": "file:vendor/csstype-3.2.3.tgz",
+    "detect-libc": "file:vendor/detect-libc-2.1.2.tgz",
+    "fdir": "file:vendor/fdir-6.5.0.tgz",
+    "lightningcss": "file:vendor/lightningcss-1.33.0.tgz",
+    "lightningcss-linux-arm64-gnu": "file:vendor/lightningcss-linux-arm64-gnu-1.33.0.tgz",
+    "nanoid": "file:vendor/nanoid-3.3.19.tgz",
+    "picocolors": "file:vendor/picocolors-1.1.1.tgz",
+    "picomatch": "file:vendor/picomatch-4.0.7.tgz",
+    "postcss": "file:vendor/postcss-8.5.28.tgz",
+    "rolldown": "file:vendor/rolldown-1.2.9.tgz",
+    "source-map-js": "file:vendor/source-map-js-1.2.1.tgz",
+    "tinyglobby": "file:vendor/tinyglobby-0.2.17.tgz",
+    "typescript": "file:vendor/typescript-7.0.2.tgz",
+    "vite": "file:vendor/vite-8.3.0.tgz"
+  },
+  "engines": {
+    "node": ">=22.14"
+  }
+}
